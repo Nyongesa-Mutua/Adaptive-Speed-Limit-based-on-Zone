@@ -1,0 +1,39 @@
+services:
+  road-redis:
+    image: docker.io/library/redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - road_redis_data:/data
+    restart: unless-stopped
+
+  road-backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      - PORT=3000
+      - REDIS_URL=redis://road-redis:6379
+      - DB_PATH=/app/data/trips.db
+    ports:
+      - "3000:3000"
+    volumes:
+      - road_sqlite_data:/app/data
+    depends_on:
+      - road-redis
+    restart: unless-stopped
+
+  road-frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ""
+    ports:
+      - "8080:80"
+    depends_on:
+      - road-backend
+    restart: unless-stopped
+
+volumes:
+  road_redis_data:
+  road_sqlite_data:
