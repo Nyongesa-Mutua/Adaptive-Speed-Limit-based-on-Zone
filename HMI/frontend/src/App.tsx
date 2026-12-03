@@ -20,7 +20,6 @@ export default function App() {
   const [initialLoading, setInitialLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Track last payload snapshot so identical polls don't trigger unnecessary re-renders
   const lastSnapshotRef = useRef<string>("");
 
   const refresh = useCallback(async (isManual = false) => {
@@ -58,7 +57,15 @@ export default function App() {
   }, [data.recentLogs, selectedTrip]);
 
   return (
-    <main style={{ fontFamily: "system-ui, sans-serif", maxWidth: 1280, margin: "0 auto", padding: 16 }}>
+    <main
+      style={{
+        fontFamily: "system-ui, -apple-system, sans-serif",
+        maxWidth: 1280,
+        margin: "0 auto",
+        padding: 16,
+        color: "#111827",
+      }}
+    >
       <TopControlsBar
         activeView={activeView}
         onChangeView={setActiveView}
@@ -70,23 +77,42 @@ export default function App() {
       />
 
       {error && (
-        <div style={{ padding: 10, marginBottom: 12, background: "#fef2f2", color: "#991b1b", borderRadius: 6 }}>
+        <div
+          style={{
+            padding: 10,
+            marginBottom: 12,
+            background: "#fef2f2",
+            color: "#991b1b",
+            border: "1px solid #fecaca",
+            borderRadius: 8,
+            fontSize: 13,
+          }}
+        >
           {error}
         </div>
       )}
 
-      <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 16 }}>
-        <MapCanvas
-          activeView={activeView}
-          incidents={data.incidents}
-          segments={data.segments}
-          tripLogs={visibleLogs}
-        />
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))",
+          gap: 16,
+          alignItems: "start",
+        }}
+      >
+        <div style={{ gridColumn: "span 2" }}>
+          <MapCanvas
+            activeView={activeView}
+            incidents={data.incidents}
+            segments={data.segments}
+            tripLogs={visibleLogs}
+          />
+        </div>
 
         {activeView === "authority" ? (
           <AuthoritySummaryCard incidents={data.incidents} segments={data.segments} />
         ) : (
-          <SaccoSummaryCard drivers={data.drivers} />
+          <SaccoSummaryCard drivers={data.drivers} latestLog={visibleLogs[0]} />
         )}
       </div>
     </main>

@@ -21,14 +21,30 @@ db.run(`
     accel_z_g REAL NOT NULL DEFAULT 1.0,
     brake_g REAL NOT NULL DEFAULT 0,
     event_type TEXT NOT NULL DEFAULT 'telemetry',
+    recommended_speed_kmh REAL NOT NULL DEFAULT 50,
+    zone_label TEXT NOT NULL DEFAULT 'Urban Road',
+    weather_condition TEXT NOT NULL DEFAULT 'clear',
     recorded_at TEXT NOT NULL
   );
 `);
 
+// Safe migrations if trips.db already existed
+for (const sql of [
+  "ALTER TABLE trip_logs ADD COLUMN recommended_speed_kmh REAL NOT NULL DEFAULT 50;",
+  "ALTER TABLE trip_logs ADD COLUMN zone_label TEXT NOT NULL DEFAULT 'Urban Road';",
+  "ALTER TABLE trip_logs ADD COLUMN weather_condition TEXT NOT NULL DEFAULT 'clear';",
+]) {
+  try {
+    db.run(sql);
+  } catch {
+    // Column already exists
+  }
+}
+
 db.run(`
   CREATE TABLE IF NOT EXISTS road_incidents (
     id TEXT PRIMARY KEY,
-    category TEXT NOT NULL, -- 'pothole' | 'blackspot'
+    category TEXT NOT NULL,
     lat REAL NOT NULL,
     lon REAL NOT NULL,
     hit_count INTEGER NOT NULL DEFAULT 1,
@@ -53,15 +69,26 @@ export interface TelemetryInput {
   recorded_at?: string;
 }
 
+export interface EnrichedLogMeta {
+  eventType: string;
+  recommendedSpeedKmh: number;
+  zoneLabel: string;
+  weatherCondition: string;
+}
+
 const insertLogStmt = db.prepare(`
   INSERT INTO trip_logs (
-    device_id, trip_id, lat, lon, speed_kmh, accel_z_g, brake_g, event_type, recorded_at
-  ) VALUES ($device_id, $trip_id, $lat, $lon, $speed_kmh, $accel_z_g, $brake_g, $event_type, $recorded_at)
+    device_id, trip_id, lat, lon, speed_kmh, accel_z_g, brake_g,
+    event_type, recommended_speed_kmh, zone_label, weather_condition, recorded_at
+  ) VALUES (
+    $device_id, $trip_id, $lat, $lon, $speed_kmh, $accel_z_g, $brake_g,
+    $event_type, $recommended_speed_kmh, $zone_label, $weather_condition, $recorded_at
+  )
 `);
 
 export function insertTelemetryLog(
   input: Required<TelemetryInput>,
-  eventType: string
+  meta: EnrichedLogMeta
 ): void {
   insertLogStmt.run({
     $device_id: input.device_id,
@@ -71,7 +98,10 @@ export function insertTelemetryLog(
     $speed_kmh: input.speed_kmh,
     $accel_z_g: input.accel_z_g,
     $brake_g: input.brake_g,
-    $event_type: eventType,
+    $event_type: meta.eventType,
+    $recommended_speed_kmh: meta.recommendedSpeedKmh,
+    $zone_label: meta.zoneLabel,
+    $weather_condition: meta.weatherCondition,
     $recorded_at: input.recorded_at,
   });
 }
@@ -138,9 +168,12 @@ export function upsertIncident(params: {
     return { id: params.id, hit_count: 1, created: true };
   }
 
-  // Smooth coordinates slightly toward new reading
-  const nextLat = Number(((existing.lat * existing.hit_count + params.lat) / (existing.hit_count + 1)).toFixed(6));
-  const nextLon = Number(((existing.lon * existing.hit_count + params.lon) / (existing.hit_count + 1)).toFixed(6));
+  const nextLat = Number(
+    ((existing.lat * existing.hit_count + params.lat) / (existing.hit_count + 1)).toFixed(6)
+  );
+  const nextLon = Number(
+    ((existing.lon * existing.hit_count + params.lon) / (existing.hit_count + 1)).toFixed(6)
+  );
 
   updateIncidentStmt.run({
     $id: params.id,
@@ -168,7 +201,6 @@ export function getAuthorityMapData() {
     last_seen: string;
   }>;
 
-  // Grid speed buckets (~110m blocks via 3 decimal places)
   const speedBuckets = db
     .prepare(`
       SELECT
@@ -211,7 +243,9 @@ export function getAuthorityMapData() {
 export function getSaccoDashboardData() {
   const recentLogs = db
     .prepare(`
-      SELECT id, device_id, trip_id, lat, lon, speed_kmh, accel_z_g, brake_g, event_type, recorded_at
+      SELECT
+        id, device_id, trip_id, lat, lon, speed_kmh, accel_z_g, brake_g,
+        event_type, recommended_speed_kmh, zone_label, weather_condition, recorded_at
       FROM trip_logs
       ORDER BY id DESC
       LIMIT 300
@@ -244,7 +278,6 @@ export function getSaccoDashboardData() {
   const scoredDrivers = deviceSummary.map((d) => {
     const penalty = d.harsh_brake_events * 6 + d.overspeed_events * 8 + d.rough_bump_events * 2;
     const smoothnessScore = Math.max(0, Math.min(100, 100 - penalty));
-    // Estimated fuel-efficiency index (0-100) for demo display
     const fuelEfficiencyIndex = Math.max(
       25,
       Math.min(100, Math.round(smoothnessScore * 0.7 + Math.min(d.avg_speed_kmh, 55) * 0.55))
