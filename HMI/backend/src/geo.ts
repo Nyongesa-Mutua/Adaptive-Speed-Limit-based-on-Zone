@@ -8,6 +8,12 @@ const GEO_KEYS: Record<"pothole" | "blackspot", string> = {
   blackspot: "geo:blackspots",
 };
 
+export interface NearbyHazard {
+  id: string;
+  category: "pothole" | "blackspot";
+  distance_m: number;
+}
+
 export async function findOrCreateIncidentId(
   category: "pothole" | "blackspot",
   lat: number,
@@ -37,4 +43,40 @@ export async function findOrCreateIncidentId(
   const incidentId = `${category}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   await redis.geoadd(key, lon, lat, incidentId);
   return { incidentId, isNew: true };
+}
+
+export async function getNearbyHazards(
+  lat: number,
+  lon: number,
+  radiusMeters = 150
+): Promise<NearbyHazard[]> {
+  const results: NearbyHazard[] = [];
+
+  for (const [category, key] of Object.entries(GEO_KEYS) as Array<
+    ["pothole" | "blackspot", string]
+  >) {
+    const matches = (await redis.geosearch(
+      key,
+      "FROMLONLAT",
+      lon,
+      lat,
+      "BYRADIUS",
+      radiusMeters,
+      "m",
+      "WITHDIST",
+      "ASC",
+      "COUNT",
+      5
+    )) as Array<[string, string]>;
+
+    for (const [id, dist] of matches || []) {
+      results.push({
+        id,
+        category,
+        distance_m: Math.round(Number(dist)),
+      });
+    }
+  }
+
+  return results.sort((a, b) => a.distance_m - b.distance_m);
 }

@@ -17,7 +17,7 @@ export interface SpeedSegment {
   avg_speed_kmh: number;
   samples: number;
   dwell_alert: boolean;
-  congestion_status: "congested" | "moderate" | "free_flow";
+  congestion_status: "congested" | "moderate" | "free_flow" | string;
 }
 
 export interface DriverSummary {
@@ -42,6 +42,9 @@ export interface TripLog {
   accel_z_g: number;
   brake_g: number;
   event_type: string;
+  recommended_speed_kmh?: number;
+  zone_label?: string;
+  weather_condition?: "clear" | "wet" | "heavy_rain" | string;
   recorded_at: string;
 }
 

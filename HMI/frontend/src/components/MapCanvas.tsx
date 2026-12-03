@@ -72,10 +72,22 @@ export function MapCanvas({ activeView, incidents, segments, tripLogs }: Props) 
                 }}
               >
                 <Popup>
-                  <strong>{ev.event_type}</strong>
-                  <br />
-                  Unit: {ev.device_id} | Speed: {ev.speed_kmh} km/h
-                </Popup>
+  <strong>{ev.event_type}</strong>
+  <br />
+  Unit: {ev.device_id} | Speed: {ev.speed_kmh} km/h
+  {typeof ev.recommended_speed_kmh === "number" && (
+    <>
+      <br />
+      Target Cap: {ev.recommended_speed_kmh} km/h
+    </>
+  )}
+  {(ev.zone_label || ev.weather_condition) && (
+    <>
+      <br />
+      {ev.zone_label ?? "Urban Road"} · {ev.weather_condition ?? "clear"}
+    </>
+  )}
+</Popup>
               </CircleMarker>
             ))}
 
