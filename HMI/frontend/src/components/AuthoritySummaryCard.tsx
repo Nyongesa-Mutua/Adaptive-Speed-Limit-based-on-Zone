@@ -1,11 +1,14 @@
-import type { Incident, SpeedSegment } from "../types";
+import type { DeviceStatus, Incident, SpeedSegment } from "../types";
+import { DeviceStatusList } from "./DeviceStatusList";
 
 interface Props {
   incidents: Incident[];
   segments: SpeedSegment[];
+  devices: DeviceStatus[];
+  onLocateDevice: (device: DeviceStatus) => void;
 }
 
-export function AuthoritySummaryCard({ incidents, segments }: Props) {
+export function AuthoritySummaryCard({ incidents, segments, devices = [], onLocateDevice }: Props) {
   const potholes = incidents.filter((i) => i.category === "pothole").length;
   const blackspots = incidents.filter((i) => i.category === "blackspot").length;
   const congestedZones = segments.filter((s) => s.congestion_status === "congested").length;
@@ -41,6 +44,9 @@ export function AuthoritySummaryCard({ incidents, segments }: Props) {
           </div>
         ))
       )}
+
+      <h3 style={{ margin: "14px 0 8px", fontSize: 14 }}>Device Connectivity</h3>
+      <DeviceStatusList devices={devices} onLocateDevice={onLocateDevice} compact />
     </section>
   );
 }

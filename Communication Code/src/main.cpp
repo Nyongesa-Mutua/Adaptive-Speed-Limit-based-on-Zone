@@ -52,9 +52,10 @@ const int GPS_TX_PIN  = 17;
 const int LED_PIN     = 2;    // onboard LED 
 const int BUZZER_PIN  = 4;    // optional buzzer 
 // Reporting 
-const unsigned long NORMAL_INTERVAL_MS    = 2000;  // normal: one packet every 2 s
-const unsigned long OVERSPEED_INTERVAL_MS = 1000;  // while speeding: every 1 s
-const float SPEED_LIMIT_KMH = 80.0;                // local LED/buzzer limit (match your server)
+const unsigned long NORMAL_INTERVAL_MS     = 2000;  // normal: one packet every 2 s
+const unsigned long OVERSPEED_INTERVAL_MS  = 1000;  // while speeding: every 1 s
+const float SPEED_LIMIT_KMH                = 80.0;  // fallback limit when offline / before 1st reply
+const unsigned long ADAPTIVE_LIMIT_TTL_MS  = 30000; // revert to fallback if server silent > 30 s
 //Pothole and bump detection 
 const float BUMP_THRESHOLD_G    = 0.5;    // how far Z must move from baseline to count (g)
 const float BUMP_MIN_SPEED_KMH  = 10.0;   // ignore shocks when (almost) stopped.
@@ -67,13 +68,13 @@ const float HARSH_BRAKE_G = 0.35;               // braking stronger than this is
 const unsigned long BRAKE_LOCKOUT_MS = 3000;    // at most one harsh-brake event per 3 s
 
 //--- Behaviour without a GPS fix ---
-// Indoors the GPS usually has NO fix. By default we send nothing in that case,so fake locations don't pollute map. 
-const bool  ALLOW_SEND_WITHOUT_FIX = true;//tre for benchtest, false for real use
+// Indoors the GPS usually has NO fix. By default we send nothing in that case, so fake locations don't pollute map. 
+const bool  ALLOW_SEND_WITHOUT_FIX = false;     // true for benchtest, false for real use
 const float FALLBACK_LAT = -1.2921;
 const float FALLBACK_LON = 36.8219;
 
-// Set true if server accepts extra JSON fields. Adds "event" and "sats".
-const bool SEND_EXTRA_FIELDS = false;
+// Sends "event" and "sats" (accepted by the HMI backend).
+const bool SEND_EXTRA_FIELDS = true;
 
 // ============================================================================
 //  2. GLOBAL OBJECTS AND VARIABLES
@@ -87,9 +88,24 @@ HardwareSerial gpsSerial(2);  // ESP32 has 3 hardware UARTs. UART0 = USB/Serial 
 // (not String) because the queue copies the struct byte-for-byte.
 struct Packet {
   char  tripId[40];
+  char  recordedAt[24];       // ISO 8601 UTC timestamp, e.g. "2026-12-10T14:32:05Z"
   float lat, lon, speed, accelZ, brake;
   char  event[16];            // "periodic", "pothole", "bump", "harsh_brake", "overspeed"
 };
+
+// Adaptive speed decision returned by the HMI backend on POST /api/telemetry.
+struct AdaptiveState {
+  float recommendedSpeedKmh;
+  bool  slowDown;
+  char  zone[32];
+  char  weather[16];
+  int   upcomingHazards;
+  unsigned long updatedAtMs;
+  bool  hasServerData;
+};
+
+portMUX_TYPE adaptiveMux = portMUX_INITIALIZER_UNLOCKED;
+AdaptiveState adaptiveState = { SPEED_LIMIT_KMH, false, "Unknown", "clear", 0, 0, false };
 
 QueueHandle_t txQueue;        // the "mailbox" between the sensing side and the network side
 volatile uint32_t droppedPackets = 0;  // counts packets lost (queue full or repeated failures)
@@ -238,6 +254,13 @@ bool queueReading(const char* eventName, float azOverride, bool useOverride) {
     return false;   // no fix and not allowed to fake: send nothing
   }
 
+  // Capture original GPS UTC timestamp so offline-queued packets preserve event time.
+  if (gps.date.isValid() && gps.time.isValid() && gps.date.year() > 2000) {
+    snprintf(p.recordedAt, sizeof(p.recordedAt), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+             (int)gps.date.year(), (int)gps.date.month(), (int)gps.date.day(),
+             (int)gps.time.hour(), (int)gps.time.minute(), (int)gps.time.second());
+  }
+
   // accel_z_g: either the value of the event just detected, or the most
   // extreme Z reading seen since the last packet (baseline + biggest deviation).
   p.accelZ = useOverride ? azOverride : (baselineZ + peakDev);
@@ -258,27 +281,164 @@ bool queueReading(const char* eventName, float azOverride, bool useOverride) {
   return true;
 }
 
+// Lightweight JSON helpers for reading the HMI /api/telemetry response without heap bloat.
+const char* findJsonFieldValue(const char* json, const char* key) {
+  char pattern[40];
+  snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+  const char* p = strstr(json, pattern);
+  if (!p) return NULL;
+  p += strlen(pattern);
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+  if (*p != ':') return NULL;
+  p++;
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+  return p;
+}
+
+bool parseJsonFloat(const char* json, const char* key, float &out) {
+  const char* p = findJsonFieldValue(json, key);
+  if (!p) return false;
+  char* endPtr = NULL;
+  float val = strtof(p, &endPtr);
+  if (endPtr == p || !std::isfinite(val)) return false;
+  out = val;
+  return true;
+}
+
+bool parseJsonBool(const char* json, const char* key, bool &out) {
+  const char* p = findJsonFieldValue(json, key);
+  if (!p) return false;
+  if (strncmp(p, "true", 4) == 0) { out = true; return true; }
+  if (strncmp(p, "false", 5) == 0) { out = false; return true; }
+  return false;
+}
+
+bool parseJsonString(const char* json, const char* key, char* out, size_t outLen) {
+  if (outLen == 0) return false;
+  const char* p = findJsonFieldValue(json, key);
+  if (!p || *p != '"') return false;
+  p++;
+  size_t i = 0;
+  while (*p && *p != '"' && i < outLen - 1) {
+    if (*p == '\\' && *(p + 1)) p++;
+    out[i++] = *p++;
+  }
+  out[i] = '\0';
+  return true;
+}
+
+int countJsonArrayObjects(const char* json, const char* key) {
+  const char* p = findJsonFieldValue(json, key);
+  if (!p || *p != '[') return 0;
+  int count = 0;
+  int depth = 0;
+  bool inString = false;
+  for (; *p; p++) {
+    if (*p == '"' && p > json && *(p - 1) != '\\') inString = !inString;
+    if (inString) continue;
+    if (*p == '[' || *p == '{') {
+      if (*p == '{' && depth == 1) count++;
+      depth++;
+    } else if (*p == ']' || *p == '}') {
+      depth--;
+      if (depth <= 0) break;
+    }
+  }
+  return count;
+}
+
+void updateAdaptiveFromResponse(const char* json) {
+  float recSpeed = SPEED_LIMIT_KMH;
+  if (!parseJsonFloat(json, "recommended_speed_kmh", recSpeed) || recSpeed <= 0.0f) return;
+
+  bool slow = false;
+  parseJsonBool(json, "slow_down", slow);
+
+  char zone[32] = "Urban Road";
+  parseJsonString(json, "zone", zone, sizeof(zone));
+
+  char weather[16] = "clear";
+  parseJsonString(json, "weather", weather, sizeof(weather));
+
+  int hazards = countJsonArrayObjects(json, "upcoming_hazards");
+
+  taskENTER_CRITICAL(&adaptiveMux);
+  adaptiveState.recommendedSpeedKmh = recSpeed;
+  adaptiveState.slowDown = slow;
+  strlcpy(adaptiveState.zone, zone, sizeof(adaptiveState.zone));
+  strlcpy(adaptiveState.weather, weather, sizeof(adaptiveState.weather));
+  adaptiveState.upcomingHazards = hazards;
+  adaptiveState.updatedAtMs = millis();
+  adaptiveState.hasServerData = true;
+  taskEXIT_CRITICAL(&adaptiveMux);
+}
+
+float getEffectiveSpeedLimit(unsigned long now, bool &serverSlowDown,
+                             char* zoneOut = NULL, size_t zoneLen = 0,
+                             char* weatherOut = NULL, size_t weatherLen = 0,
+                             int* hazardsOut = NULL) {
+  AdaptiveState snap;
+  taskENTER_CRITICAL(&adaptiveMux);
+  snap = adaptiveState;
+  taskEXIT_CRITICAL(&adaptiveMux);
+
+  bool fresh = snap.hasServerData && (now - snap.updatedAtMs <= ADAPTIVE_LIMIT_TTL_MS);
+  if (zoneOut && zoneLen > 0) strlcpy(zoneOut, fresh ? snap.zone : "Offline", zoneLen);
+  if (weatherOut && weatherLen > 0) strlcpy(weatherOut, fresh ? snap.weather : "unknown", weatherLen);
+  if (hazardsOut) *hazardsOut = fresh ? snap.upcomingHazards : 0;
+
+  if (fresh) {
+    serverSlowDown = snap.slowDown;
+    return snap.recommendedSpeedKmh;
+  }
+  serverSlowDown = false;
+  return SPEED_LIMIT_KMH;
+}
+
 // Does the actual HTTP POST. Returns the HTTP status code (200 = OK, negative = error).
 int postPacket(const Packet &p) {
-  char body[320];
+  char body[384];
   // Build the JSON text. %.6f = 6 decimals (about 0.1 m precision for lat/lon).
   int n = snprintf(body, sizeof(body),
     "{\"device_id\":\"%s\",\"trip_id\":\"%s\",\"lat\":%.6f,\"lon\":%.6f,"
-    "\"speed_kmh\":%.2f,\"accel_z_g\":%.3f,\"brake_g\":%.3f}",
+    "\"speed_kmh\":%.2f,\"accel_z_g\":%.3f,\"brake_g\":%.3f",
     DEVICE_ID, p.tripId, p.lat, p.lon, p.speed, p.accelZ, p.brake);
 
-  if (SEND_EXTRA_FIELDS && n > 0 && n < (int)sizeof(body) - 40) {
-    // Overwrites the final '}' with extra fields, then close the JSON again.
-    snprintf(body + n - 1, sizeof(body) - n + 1,
-             ",\"event\":\"%s\",\"sats\":%d}", p.event, (int)gps.satellites.value());
+  if (n < 0 || n >= (int)sizeof(body) - 2) return -1;
+
+  if (p.recordedAt[0] != '\0') {
+    int added = snprintf(body + n, sizeof(body) - n, ",\"recorded_at\":\"%s\"", p.recordedAt);
+    if (added > 0 && n + added < (int)sizeof(body) - 2) n += added;
   }
+
+  if (SEND_EXTRA_FIELDS) {
+    int added = snprintf(body + n, sizeof(body) - n,
+                         ",\"event\":\"%s\",\"sats\":%d", p.event, (int)gps.satellites.value());
+    if (added > 0 && n + added < (int)sizeof(body) - 2) n += added;
+  }
+
+  body[n++] = '}';
+  body[n] = '\0';
 
   HTTPClient http;
   http.begin(TELEMETRY_URL);
   http.addHeader("Content-Type", "application/json");
   http.setTimeout(8000);
   int code = http.POST(body);
-  Serial.printf("  POST [%s] -> HTTP %d\n", p.event, code);
+  if (code >= 200 && code < 300) {
+    String resp = http.getString();
+    updateAdaptiveFromResponse(resp.c_str());
+
+    bool slowDown = false;
+    char zone[32], weather[16];
+    int hazards = 0;
+    float limit = getEffectiveSpeedLimit(millis(), slowDown, zone, sizeof(zone),
+                                         weather, sizeof(weather), &hazards);
+    Serial.printf("  POST [%s] -> HTTP %d | limit=%.0f km/h%s (%s, %s, hazards=%d)\n",
+                  p.event, code, limit, slowDown ? " SLOW_DOWN" : "", zone, weather, hazards);
+  } else {
+    Serial.printf("  POST [%s] -> HTTP %d\n", p.event, code);
+  }
   http.end();
   return code;
 }
@@ -427,7 +587,12 @@ void processImu(unsigned long now) {
 // Called every loop; sends a normal packet when the timer expires and prints a status line.
 void handleReporting(unsigned long now) {
   float speed = currentSpeedKmh();
-  bool over = speed > SPEED_LIMIT_KMH;
+  bool serverSlowDown = false;
+  char zone[32], weather[16];
+  int hazards = 0;
+  float effectiveLimit = getEffectiveSpeedLimit(now, serverSlowDown, zone, sizeof(zone),
+                                                weather, sizeof(weather), &hazards);
+  bool over = speed > effectiveLimit;
   unsigned long interval = over ? OVERSPEED_INTERVAL_MS : NORMAL_INTERVAL_MS;
   if (now - lastSendMs < interval) return;
   lastSendMs = now;                              // restart timer even if we can't send
@@ -438,9 +603,10 @@ void handleReporting(unsigned long now) {
   const char* bumpStatus = (now - lastBumpMs < 3000 && lastBumpMs != 0) ? lastBumpLabel : "SMOOTH";
 
   if (hasFix()) {
-    Serial.printf("FIX sats=%d hdop=%.1f | lat=%.6f lon=%.6f | speed=%.1f km/h%s | z=%.2f g brake=%.2f g | road=%s | dropped=%u\n",
+    Serial.printf("FIX sats=%d hdop=%.1f | lat=%.6f lon=%.6f | speed=%.1f/%.0f km/h%s | zone=%s weather=%s hazards=%d | z=%.2f g brake=%.2f g | road=%s | dropped=%u\n",
                   (int)gps.satellites.value(), gps.hdop.hdop(),
-                  gps.location.lat(), gps.location.lng(), speed, over ? " OVERSPEED" : "",
+                  gps.location.lat(), gps.location.lng(), speed, effectiveLimit,
+                  over ? " OVERSPEED" : "", zone, weather, hazards,
                   baselineZ + peakDev, peakBrake, bumpStatus, (unsigned)droppedPackets);
   } else {
     Serial.printf("NO FIX yet | sats=%d | GPS chars received=%u | road=%s\n",
@@ -454,9 +620,11 @@ void handleReporting(unsigned long now) {
   queueReading(over ? "overspeed" : "periodic", 0, false);
 }
 
-// LED and buzzer: on while speeding, and briefly after each detected event.
+// LED and buzzer: on while exceeding the adaptive speed limit, and briefly after each detected event.
 void updateIndicators(unsigned long now) {
-  bool on = (currentSpeedKmh() > SPEED_LIMIT_KMH) || (now < alertUntilMs);
+  bool serverSlowDown = false;
+  float effectiveLimit = getEffectiveSpeedLimit(now, serverSlowDown);
+  bool on = (currentSpeedKmh() > effectiveLimit) || (now < alertUntilMs);
   digitalWrite(LED_PIN, on ? HIGH : LOW);
   digitalWrite(BUZZER_PIN, on ? HIGH : LOW);
 }

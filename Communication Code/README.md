@@ -7,9 +7,9 @@ On-vehicle telemetry unit for the Adaptive Speed Limit project. It reads **locat
 - **Sensing (`loop()`)**: feeds GPS data continuously and samples the MPU6050 at 100 Hz.
 - **Pothole / bump**: a sudden shock on the Z axis above 0.5 g while moving faster than 10 km/h. Down-then-up is classed as a pothole, up-then-down as a bump.
 - **Harsh braking**: forward deceleration above 0.35 g (MPU X axis must point forward).
-- **Overspeed**: GPS speed above the local limit (80 km/h by default) turns on the LED and buzzer and doubles the send rate.
-- **Networking (separate task)**: packets go through a queue to an HTTP sender that retries failed sends, so slow WiFi never blocks the sensors.
-- **No GPS fix means no data**: nothing is sent until the GPS has a valid fix, so fake positions never reach the map.
+- **Overspeed & adaptive limits**: `POST /api/telemetry` returns `recommended_speed_kmh`, `slow_down`, `zone`, `weather`, and `upcoming_hazards`. The firmware uses the server's `recommended_speed_kmh` as its active speed limit (falling back to `80 km/h` if offline for more than 30 s), driving the LED/buzzer and doubling the send rate while speeding.
+- **Networking (separate task)**: packets go through a queue (with original GPS UTC `recorded_at`, `event`, and `sats`) to an HTTP sender that retries failed sends and parses the server's adaptive speed response, so slow WiFi never blocks the sensors.
+- **No GPS fix means no data**: nothing is sent until the GPS has a valid fix (`ALLOW_SEND_WITHOUT_FIX = false`), so fake positions never reach the map.
 
 ## Setup
 
