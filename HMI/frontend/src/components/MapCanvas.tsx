@@ -67,7 +67,12 @@ export function MapCanvas({ activeView, incidents, segments, tripLogs }: Props) 
                 center={[ev.lat, ev.lon]}
                 radius={7}
                 pathOptions={{
-                  color: ev.event_type === "harsh_brake" ? "#dc2626" : "#d97706",
+                  color:
+                    ev.event_type === "harsh_brake"
+                      ? "#dc2626"
+                      : ev.event_type === "overspeed"
+                        ? "#7c3aed"
+                        : "#d97706",
                   fillOpacity: 0.85,
                 }}
               >

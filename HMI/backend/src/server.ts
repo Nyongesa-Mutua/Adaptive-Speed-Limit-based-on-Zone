@@ -13,8 +13,9 @@ import {
 import { findOrCreateIncidentId, getNearbyHazards, redis } from "./geo";
 
 const PORT = Number(process.env.PORT || 3000);
-const POTHOLE_Z_THRESHOLD = Number(process.env.POTHOLE_Z_THRESHOLD || 1.8);
-const BRAKE_G_THRESHOLD = Number(process.env.BRAKE_G_THRESHOLD || 0.45);
+const POTHOLE_Z_THRESHOLD = Number(process.env.POTHOLE_Z_THRESHOLD || 1.5);
+const Z_DELTA_THRESHOLD = Math.max(0.1, POTHOLE_Z_THRESHOLD - 1.0);
+const BRAKE_G_THRESHOLD = Number(process.env.BRAKE_G_THRESHOLD || 0.35);
 const RADIUS_METERS = Number(process.env.CLUSTER_RADIUS_M || 15);
 const PLAYBACK_RADIUS_M = Number(process.env.PLAYBACK_RADIUS_M || 150);
 
@@ -35,7 +36,7 @@ async function handleTelemetry(body: TelemetryInput) {
     return jsonResponse({ error: "lat and lon must be numbers" }, 400);
   }
 
-  const normalized: Required<TelemetryInput> = {
+  const normalized: Omit<Required<TelemetryInput>, "event" | "sats"> = {
     device_id: body.device_id || "unknown-device",
     trip_id: body.trip_id || "default-trip",
     lat: body.lat,
@@ -46,14 +47,14 @@ async function handleTelemetry(body: TelemetryInput) {
     recorded_at: body.recorded_at || new Date().toISOString(),
   };
 
-  const isPothole = normalized.accel_z_g >= POTHOLE_Z_THRESHOLD && normalized.speed_kmh > 3;
-  const isHarshBrake = normalized.brake_g >= BRAKE_G_THRESHOLD;
-
-  const eventType = isPothole
-    ? "pothole"
-    : isHarshBrake
-      ? "harsh_brake"
-      : "telemetry";
+  const firmwareEvent = typeof body.event === "string" ? body.event.trim().toLowerCase() : "";
+  const zShockDelta = Math.abs(normalized.accel_z_g - 1.0);
+  const isBumpEvent = firmwareEvent === "bump";
+  const isPothole =
+    firmwareEvent === "pothole" ||
+    (!isBumpEvent && zShockDelta >= Z_DELTA_THRESHOLD && normalized.speed_kmh > 3);
+  const isHarshBrake =
+    firmwareEvent === "harsh_brake" || normalized.brake_g >= BRAKE_G_THRESHOLD;
 
   // 1. Fetch cached/live weather, zone, and 150m hazard playback in parallel
   const [weather, zone, upcomingHazards] = await Promise.all([
@@ -70,6 +71,16 @@ async function handleTelemetry(body: TelemetryInput) {
     zone,
     nearbyHazardCount: upcomingHazards.length,
   });
+
+  const eventType = isPothole
+    ? "pothole"
+    : isHarshBrake
+      ? "harsh_brake"
+      : isBumpEvent
+        ? "bump"
+        : firmwareEvent === "overspeed" || decision.slow_down
+          ? "overspeed"
+          : "telemetry";
 
   // 3. Persist movement + context to SQLite
   insertTelemetryLog(normalized, {
@@ -88,6 +99,8 @@ async function handleTelemetry(body: TelemetryInput) {
   }> = [];
 
   if (isPothole) {
+    const potholeSeverity =
+      normalized.accel_z_g >= 1.0 ? normalized.accel_z_g : 1.0 + zShockDelta;
     const geoMatch = await findOrCreateIncidentId(
       "pothole",
       normalized.lat,
@@ -99,7 +112,7 @@ async function handleTelemetry(body: TelemetryInput) {
       category: "pothole",
       lat: normalized.lat,
       lon: normalized.lon,
-      severity: normalized.accel_z_g,
+      severity: potholeSeverity,
       speedKmh: normalized.speed_kmh,
       seenAt: normalized.recorded_at,
       isNew: geoMatch.isNew,
@@ -189,7 +202,12 @@ Bun.serve({
     }
 
     if (req.method === "GET" && url.pathname === "/api/map/sacco") {
-      return jsonResponse(getSaccoDashboardData());
+      return jsonResponse(
+        getSaccoDashboardData({
+          zDeltaThreshold: Z_DELTA_THRESHOLD,
+          brakeGThreshold: BRAKE_G_THRESHOLD,
+        })
+      );
     }
 
     return jsonResponse({ error: "Not found" }, 404);

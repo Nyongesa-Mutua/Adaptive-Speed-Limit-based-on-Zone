@@ -173,6 +173,8 @@ Content-Type: application/json
 | `accel_z_g` | Number | Optional | `1.0` | Vertical acceleration in **g** (`1.0` = flat road) |
 | `brake_g` | Number | Optional | `0` | Longitudinal braking deceleration in **g** |
 | `recorded_at` | String | Optional | Server UTC time | Original ISO 8601 UTC timestamp |
+| `event` | String | Optional | Computed server-side | Optional firmware classification (`"periodic"`, `"pothole"`, `"bump"`, `"harsh_brake"`, `"overspeed"`) |
+| `sats` | Number | Optional | — | Optional GPS satellite count from vehicle unit |
 
 #### Smoke Test (`curl`)
 
@@ -228,8 +230,8 @@ All `/api/*` routes and `/health` are also exposed through Nginx on port `8080`.
 
 | Event | Trigger Condition | Spatial Clustering (`CLUSTER_RADIUS_M = 15 m`) |
 |---|---|---|
-| **Pothole** | `accel_z_g >= 1.8` **and** `speed_kmh > 3` | Grouped in Redis key `geo:potholes` and stored as category `pothole` |
-| **Harsh Braking / Blackspot** | `brake_g >= 0.45` | Grouped in Redis key `geo:blackspots` and stored as category `blackspot` |
+| **Pothole** | `event === "pothole"`, or (`event !== "bump"` and `|accel_z_g - 1.0| >= 0.5` and `speed_kmh > 3`) | Grouped in Redis key `geo:potholes` and stored as category `pothole` |
+| **Harsh Braking / Blackspot** | `event === "harsh_brake"` or `brake_g >= 0.35` | Grouped in Redis key `geo:blackspots` and stored as category `blackspot` |
 
 When a new detection falls within `15 m` of an existing incident of the same category, `hit_count` increments, coordinates update to the running average, `peak_severity` keeps the maximum reading, and `avg_speed_kmh` updates incrementally.
 
@@ -272,7 +274,7 @@ road_surface_score = clamp(1 - abs(accel_z_g - 1.0) / 1.5, 0, 1)
   - `free_flow`: `avg_speed_kmh >= 35`
   - `dwell_alert`: `true` when `5` or more samples in the bucket have `speed_kmh < 3`
 - **SACCO Fleet Scores** (per `device_id`):
-  - `overspeed_events`: samples with `speed_kmh > 80`
+  - `overspeed_events`: samples with `speed_kmh > recommended_speed_kmh` or `event_type = 'overspeed'`
   - `smoothness_score` = `clamp(100 - (6 × harsh_brake_events + 8 × overspeed_events + 2 × rough_bump_events), 0, 100)`
   - `fuel_efficiency_index` = `clamp(round(smoothness_score × 0.7 + min(avg_speed_kmh, 55) × 0.55), 25, 100)`
 
@@ -310,8 +312,8 @@ road_surface_score = clamp(1 - abs(accel_z_g - 1.0) / 1.5, 0, 1)
 | `PORT` | `3000` | Backend HTTP listen port |
 | `REDIS_URL` | `redis://127.0.0.1:6379` (`redis://road-redis:6379` in Compose) | Redis connection string |
 | `DB_PATH` | `./data/trips.db` (`/app/data/trips.db` in Compose) | SQLite database file path |
-| `POTHOLE_Z_THRESHOLD` | `1.8` | Minimum `accel_z_g` to classify a pothole (with `speed_kmh > 3`) |
-| `BRAKE_G_THRESHOLD` | `0.45` | Minimum `brake_g` to classify harsh braking |
+| `POTHOLE_Z_THRESHOLD` | `1.5` | Upper `accel_z_g` threshold (`|accel_z_g - 1.0| >= POTHOLE_Z_THRESHOLD - 1.0` = `0.5 g`) to classify a pothole |
+| `BRAKE_G_THRESHOLD` | `0.35` | Minimum `brake_g` to classify harsh braking |
 | `CLUSTER_RADIUS_M` | `15` | Redis Geo clustering radius in meters |
 | `PLAYBACK_RADIUS_M` | `150` | Ahead-hazard lookup radius in meters |
 | `VITE_API_URL` | `""` in Compose (`http://localhost:3000` fallback in `api.ts`) | Frontend API base URL; empty string `""` routes via Nginx `/api/*` |

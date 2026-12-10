@@ -13,8 +13,8 @@ A vehicle telemetry and road-safety prototype developed for the WFEO hackathon. 
 | Directory | Status | Description |
 |---|---|---|
 | [`HMI/`](HMI/) | Implemented | Full-stack telemetry API (Bun + SQLite + Redis Geo) and React + Leaflet dashboard behind Nginx. See [**HMI Documentation**](HMI/README.md). |
-| [`Communication Code/`](Communication%20Code/) | Placeholder | Reserved for vehicle-to-cloud communication layer code. |
-| [`Harware Code/`](Harware%20Code/) | Placeholder | Reserved for ESP32 + GPS + IMU firmware. |
+| [`Communication Code/`](Communication%20Code/) | Implemented | ESP32 vehicle telemetry firmware (NEO-6M GPS + MPU6050 IMU) sending HTTP telemetry and receiving adaptive speed limits. See [**Firmware Documentation**](Communication%20Code/README.md). |
+| [`Harware Code/`](Harware%20Code/) | Placeholder | Reserved for additional hardware / schematic files. |
 | [`Media/`](Media/) | Placeholder | Reserved for project images and presentation assets. |
 
 ## Quick Start
@@ -42,4 +42,4 @@ For full details on system architecture, telemetry API contracts, detection & sc
 
 ## Project Status & License
 
-This repository is under active hackathon development (`Communication Code/`, `Harware Code/`, and `Media/` are currently placeholders). No license file is currently included in this repository.
+This repository is under active hackathon development (`Harware Code/` and `Media/` are currently placeholders). No license file is currently included in this repository.

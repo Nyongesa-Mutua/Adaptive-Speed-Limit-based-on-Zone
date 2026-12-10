@@ -67,6 +67,8 @@ export interface TelemetryInput {
   accel_z_g?: number;
   brake_g?: number;
   recorded_at?: string;
+  event?: string;
+  sats?: number;
 }
 
 export interface EnrichedLogMeta {
@@ -87,7 +89,7 @@ const insertLogStmt = db.prepare(`
 `);
 
 export function insertTelemetryLog(
-  input: Required<TelemetryInput>,
+  input: Omit<Required<TelemetryInput>, "event" | "sats">,
   meta: EnrichedLogMeta
 ): void {
   insertLogStmt.run({
@@ -136,13 +138,14 @@ export function upsertIncident(params: {
   seenAt: string;
   isNew: boolean;
 }) {
+  const safeSeverity = Number(params.severity.toFixed(3));
   if (params.isNew) {
     createIncidentStmt.run({
       $id: params.id,
       $category: params.category,
       $lat: params.lat,
       $lon: params.lon,
-      $severity: params.severity,
+      $severity: safeSeverity,
       $speed_kmh: params.speedKmh,
       $seen_at: params.seenAt,
     });
@@ -161,7 +164,7 @@ export function upsertIncident(params: {
       $category: params.category,
       $lat: params.lat,
       $lon: params.lon,
-      $severity: params.severity,
+      $severity: safeSeverity,
       $speed_kmh: params.speedKmh,
       $seen_at: params.seenAt,
     });
@@ -179,7 +182,7 @@ export function upsertIncident(params: {
     $id: params.id,
     $lat: nextLat,
     $lon: nextLon,
-    $severity: params.severity,
+    $severity: safeSeverity,
     $speed_kmh: params.speedKmh,
     $seen_at: params.seenAt,
   });
@@ -240,7 +243,13 @@ export function getAuthorityMapData() {
   return { incidents, heatmap, segments };
 }
 
-export function getSaccoDashboardData() {
+export function getSaccoDashboardData(thresholds?: {
+  zDeltaThreshold?: number;
+  brakeGThreshold?: number;
+}) {
+  const zDeltaThreshold = thresholds?.zDeltaThreshold ?? 0.5;
+  const brakeGThreshold = thresholds?.brakeGThreshold ?? 0.35;
+
   const recentLogs = db
     .prepare(`
       SELECT
@@ -259,13 +268,16 @@ export function getSaccoDashboardData() {
         COUNT(*) AS total_points,
         ROUND(AVG(speed_kmh), 1) AS avg_speed_kmh,
         ROUND(MAX(speed_kmh), 1) AS max_speed_kmh,
-        SUM(CASE WHEN event_type = 'harsh_brake' OR brake_g >= 0.45 THEN 1 ELSE 0 END) AS harsh_brake_events,
-        SUM(CASE WHEN event_type = 'pothole' OR accel_z_g >= 1.8 THEN 1 ELSE 0 END) AS rough_bump_events,
-        SUM(CASE WHEN speed_kmh > 80 THEN 1 ELSE 0 END) AS overspeed_events
+        SUM(CASE WHEN event_type = 'harsh_brake' OR brake_g >= $brake_threshold THEN 1 ELSE 0 END) AS harsh_brake_events,
+        SUM(CASE WHEN event_type IN ('pothole', 'bump') OR ABS(accel_z_g - 1.0) >= $z_delta_threshold THEN 1 ELSE 0 END) AS rough_bump_events,
+        SUM(CASE WHEN event_type = 'overspeed' OR speed_kmh > recommended_speed_kmh THEN 1 ELSE 0 END) AS overspeed_events
       FROM trip_logs
       GROUP BY device_id
     `)
-    .all() as Array<{
+    .all({
+      $brake_threshold: brakeGThreshold,
+      $z_delta_threshold: zDeltaThreshold,
+    }) as Array<{
     device_id: string;
     total_points: number;
     avg_speed_kmh: number;
