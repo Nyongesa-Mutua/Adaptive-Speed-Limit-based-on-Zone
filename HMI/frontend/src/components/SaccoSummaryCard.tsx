@@ -1,11 +1,14 @@
-import type { DriverSummary, TripLog } from "../types";
+import type { DeviceStatus, DriverSummary, TripLog } from "../types";
+import { DeviceStatusList } from "./DeviceStatusList";
 
 interface Props {
   drivers: DriverSummary[];
+  devices: DeviceStatus[];
   latestLog?: TripLog;
+  onLocateDevice: (device: DeviceStatus) => void;
 }
 
-export function SaccoSummaryCard({ drivers, latestLog }: Props) {
+export function SaccoSummaryCard({ drivers, devices = [], latestLog, onLocateDevice }: Props) {
   const recSpeed = latestLog?.recommended_speed_kmh ?? 50;
   const isOverLimit = typeof latestLog?.speed_kmh === "number" && latestLog.speed_kmh > recSpeed;
 
@@ -67,37 +70,7 @@ export function SaccoSummaryCard({ drivers, latestLog }: Props) {
         </div>
       )}
 
-      {drivers.length === 0 ? (
-        <p style={{ color: "#6b7280", fontSize: 13, margin: 0 }}>
-          No vehicle telemetry yet. Send test pings or run the seed script to view driver scores.
-        </p>
-      ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {drivers.map((d) => (
-            <div
-              key={d.device_id}
-              style={{
-                border: "1px solid #e5e7eb",
-                borderRadius: 8,
-                padding: 12,
-                fontSize: 13,
-              }}
-            >
-              <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 600 }}>
-                <span>{d.device_id}</span>
-                <span>Smoothness: {d.smoothness_score}/100</span>
-              </div>
-              <div style={{ marginTop: 6, color: "#4b5563", fontSize: 12 }}>
-                Avg Speed: {d.avg_speed_kmh} km/h · Fuel Index: {d.fuel_efficiency_index}/100
-              </div>
-              <div style={{ marginTop: 4, color: "#6b7280", fontSize: 12 }}>
-                Harsh Brakes: {d.harsh_brake_events} · Bumps: {d.rough_bump_events} · Overspeed:{" "}
-                {d.overspeed_events}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
+      <DeviceStatusList devices={devices} drivers={drivers} onLocateDevice={onLocateDevice} />
     </section>
   );
 }

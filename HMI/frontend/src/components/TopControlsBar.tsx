@@ -8,6 +8,8 @@ interface Props {
   onChangeTrip: (trip: string) => void;
   onRefresh: () => void;
   loading: boolean;
+  liveCount: number;
+  offlineCount: number;
 }
 
 export function TopControlsBar({
@@ -18,15 +20,39 @@ export function TopControlsBar({
   onChangeTrip,
   onRefresh,
   loading,
+  liveCount,
+  offlineCount,
 }: Props) {
   return (
     <header style={{ display: "flex", flexWrap: "wrap", gap: 12, justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
       <div>
-        <h1 style={{ margin: 0, fontSize: 22 }}>Road & Fleet Telemetry Dashboard</h1>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <h1 style={{ margin: 0, fontSize: 22 }}>Road & Fleet Telemetry Dashboard</h1>
+          {(liveCount > 0 || offlineCount > 0) && (
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 12,
+                fontWeight: 600,
+                padding: "3px 10px",
+                borderRadius: 999,
+                background: "#f8fafc",
+                border: "1px solid #e2e8f0",
+                color: "#334155",
+              }}
+            >
+              <span style={{ color: "#15803d" }}>● {liveCount} Live</span>
+              <span style={{ color: "#cbd5e1" }}>|</span>
+              <span style={{ color: "#b91c1c" }}>● {offlineCount} Offline</span>
+            </span>
+          )}
+        </div>
         <p style={{ margin: "4px 0 0", color: "#555", fontSize: 13 }}>
           {activeView === "authority"
-            ? "Road Authority View — Potholes, blackspots & congestion zones"
-            : "SACCO Manager View — Driver smoothness, fuel index & trip route"}
+            ? "Road Authority View — Potholes, blackspots, congestion & unit status"
+            : "SACCO Manager View — Live fleet status, smoothness & trip route"}
         </p>
       </div>
 

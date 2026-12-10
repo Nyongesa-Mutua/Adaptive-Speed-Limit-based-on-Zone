@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchDashboardBundle } from "./api";
 import { AuthoritySummaryCard } from "./components/AuthoritySummaryCard";
-import { MapCanvas } from "./components/MapCanvas";
+import { MapCanvas, type MapFocusTarget } from "./components/MapCanvas";
 import { SaccoSummaryCard } from "./components/SaccoSummaryCard";
 import { TopControlsBar } from "./components/TopControlsBar";
-import type { DashboardBundle, ViewMode } from "./types";
+import type { DashboardBundle, DeviceStatus, ViewMode } from "./types";
 
 const EMPTY_DATA: DashboardBundle = {
   incidents: [],
   segments: [],
   drivers: [],
   recentLogs: [],
+  devices: [],
 };
 
 export default function App() {
@@ -19,6 +20,7 @@ export default function App() {
   const [data, setData] = useState<DashboardBundle>(EMPTY_DATA);
   const [initialLoading, setInitialLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [focusTarget, setFocusTarget] = useState<MapFocusTarget | null>(null);
 
   const lastSnapshotRef = useRef<string>("");
 
@@ -47,7 +49,9 @@ export default function App() {
   }, [refresh]);
 
   const tripOptions = useMemo(() => {
-    const ids = Array.from(new Set(data.recentLogs.map((l) => l.trip_id).filter(Boolean)));
+    const ids = Array.from(
+      new Set(data.recentLogs.map((l) => l.trip_id).filter(Boolean))
+    );
     return ["ALL", ...ids];
   }, [data.recentLogs]);
 
@@ -55,6 +59,25 @@ export default function App() {
     if (selectedTrip === "ALL") return data.recentLogs;
     return data.recentLogs.filter((l) => l.trip_id === selectedTrip);
   }, [data.recentLogs, selectedTrip]);
+
+  const liveCount = useMemo(
+    () => data.devices.filter((d) => d.is_online).length,
+    [data.devices]
+  );
+  const offlineCount = useMemo(
+    () => data.devices.filter((d) => !d.is_online).length,
+    [data.devices]
+  );
+
+  const handleLocateDevice = useCallback((device: DeviceStatus) => {
+    if (device.last_lat !== null && device.last_lon !== null) {
+      setFocusTarget({
+        lat: device.last_lat,
+        lon: device.last_lon,
+        seq: Date.now(),
+      });
+    }
+  }, []);
 
   return (
     <main
@@ -74,6 +97,8 @@ export default function App() {
         onChangeTrip={setSelectedTrip}
         onRefresh={() => refresh(true)}
         loading={initialLoading}
+        liveCount={liveCount}
+        offlineCount={offlineCount}
       />
 
       {error && (
@@ -95,24 +120,35 @@ export default function App() {
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))",
+          gridTemplateColumns: "minmax(0, 2fr) minmax(320px, 1fr)",
           gap: 16,
           alignItems: "start",
         }}
       >
-        <div style={{ gridColumn: "span 2" }}>
-          <MapCanvas
-            activeView={activeView}
-            incidents={data.incidents}
-            segments={data.segments}
-            tripLogs={visibleLogs}
-          />
-        </div>
+        <MapCanvas
+          activeView={activeView}
+          selectedTrip={selectedTrip}
+          incidents={data.incidents}
+          segments={data.segments}
+          tripLogs={visibleLogs}
+          devices={data.devices}
+          focusTarget={focusTarget}
+        />
 
         {activeView === "authority" ? (
-          <AuthoritySummaryCard incidents={data.incidents} segments={data.segments} />
+          <AuthoritySummaryCard
+            incidents={data.incidents}
+            segments={data.segments}
+            devices={data.devices}
+            onLocateDevice={handleLocateDevice}
+          />
         ) : (
-          <SaccoSummaryCard drivers={data.drivers} latestLog={visibleLogs[0]} />
+          <SaccoSummaryCard
+            drivers={data.drivers}
+            devices={data.devices}
+            latestLog={visibleLogs[0]}
+            onLocateDevice={handleLocateDevice}
+          />
         )}
       </div>
     </main>

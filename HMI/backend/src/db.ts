@@ -55,8 +55,56 @@ db.run(`
   );
 `);
 
+db.run(`
+  CREATE TABLE IF NOT EXISTS device_status (
+    device_id TEXT PRIMARY KEY,
+    last_trip_id TEXT,
+    last_lat REAL,
+    last_lon REAL,
+    last_speed_kmh REAL NOT NULL DEFAULT 0,
+    last_zone_label TEXT NOT NULL DEFAULT 'Urban Road',
+    last_weather_condition TEXT NOT NULL DEFAULT 'clear',
+    last_recommended_speed_kmh REAL NOT NULL DEFAULT 50,
+    last_event_type TEXT NOT NULL DEFAULT 'telemetry',
+    has_gps_fix INTEGER NOT NULL DEFAULT 0,
+    sats INTEGER NOT NULL DEFAULT 0,
+    last_seen_at TEXT NOT NULL,
+    last_location_at TEXT
+  );
+`);
+
 db.run("CREATE INDEX IF NOT EXISTS idx_trip_logs_trip ON trip_logs(trip_id, recorded_at);");
+db.run("CREATE INDEX IF NOT EXISTS idx_trip_logs_device ON trip_logs(device_id, id DESC);");
 db.run("CREATE INDEX IF NOT EXISTS idx_incidents_category ON road_incidents(category, hit_count DESC);");
+
+// Backfill device_status from existing trip_logs if upgrading an existing database
+db.run(`
+  INSERT OR IGNORE INTO device_status (
+    device_id, last_trip_id, last_lat, last_lon, last_speed_kmh,
+    last_zone_label, last_weather_condition, last_recommended_speed_kmh,
+    last_event_type, has_gps_fix, sats, last_seen_at, last_location_at
+  )
+  SELECT
+    t.device_id,
+    t.trip_id,
+    t.lat,
+    t.lon,
+    t.speed_kmh,
+    t.zone_label,
+    t.weather_condition,
+    t.recommended_speed_kmh,
+    t.event_type,
+    1,
+    0,
+    t.recorded_at,
+    t.recorded_at
+  FROM trip_logs t
+  INNER JOIN (
+    SELECT device_id, MAX(id) AS max_id
+    FROM trip_logs
+    GROUP BY device_id
+  ) latest ON latest.max_id = t.id;
+`);
 
 export interface TelemetryInput {
   device_id?: string;
@@ -76,6 +124,27 @@ export interface EnrichedLogMeta {
   recommendedSpeedKmh: number;
   zoneLabel: string;
   weatherCondition: string;
+}
+
+export type DevicePresence = "live" | "no_fix" | "offline";
+
+export interface DeviceStatusRecord {
+  device_id: string;
+  status: DevicePresence;
+  is_online: boolean;
+  has_gps_fix: boolean;
+  last_trip_id: string | null;
+  last_lat: number | null;
+  last_lon: number | null;
+  last_speed_kmh: number;
+  last_zone_label: string;
+  last_weather_condition: string;
+  last_recommended_speed_kmh: number;
+  last_event_type: string;
+  sats: number;
+  last_seen_at: string;
+  last_location_at: string | null;
+  last_seen_seconds_ago: number;
 }
 
 const insertLogStmt = db.prepare(`
@@ -106,6 +175,152 @@ export function insertTelemetryLog(
     $weather_condition: meta.weatherCondition,
     $recorded_at: input.recorded_at,
   });
+}
+
+const upsertDeviceTelemetryStmt = db.prepare(`
+  INSERT INTO device_status (
+    device_id, last_trip_id, last_lat, last_lon, last_speed_kmh,
+    last_zone_label, last_weather_condition, last_recommended_speed_kmh,
+    last_event_type, has_gps_fix, sats, last_seen_at, last_location_at
+  ) VALUES (
+    $device_id, $trip_id, $lat, $lon, $speed_kmh,
+    $zone_label, $weather_condition, $recommended_speed_kmh,
+    $event_type, $has_gps_fix, $sats, $seen_at, $location_at
+  )
+  ON CONFLICT(device_id) DO UPDATE SET
+    last_trip_id = excluded.last_trip_id,
+    last_lat = excluded.last_lat,
+    last_lon = excluded.last_lon,
+    last_speed_kmh = excluded.last_speed_kmh,
+    last_zone_label = excluded.last_zone_label,
+    last_weather_condition = excluded.last_weather_condition,
+    last_recommended_speed_kmh = excluded.last_recommended_speed_kmh,
+    last_event_type = excluded.last_event_type,
+    has_gps_fix = excluded.has_gps_fix,
+    sats = excluded.sats,
+    last_seen_at = excluded.last_seen_at,
+    last_location_at = excluded.last_location_at
+`);
+
+export function upsertDeviceTelemetry(params: {
+  deviceId: string;
+  tripId: string;
+  lat: number;
+  lon: number;
+  speedKmh: number;
+  zoneLabel: string;
+  weatherCondition: string;
+  recommendedSpeedKmh: number;
+  eventType: string;
+  sats?: number;
+  hasGpsFix?: boolean;
+  seenAt: string;
+}): void {
+  upsertDeviceTelemetryStmt.run({
+    $device_id: params.deviceId,
+    $trip_id: params.tripId,
+    $lat: params.lat,
+    $lon: params.lon,
+    $speed_kmh: params.speedKmh,
+    $zone_label: params.zoneLabel,
+    $weather_condition: params.weatherCondition,
+    $recommended_speed_kmh: params.recommendedSpeedKmh,
+    $event_type: params.eventType,
+    $has_gps_fix: params.hasGpsFix === false ? 0 : 1,
+    $sats: typeof params.sats === "number" ? params.sats : 0,
+    $seen_at: params.seenAt,
+    $location_at: params.seenAt,
+  });
+}
+
+const upsertDeviceHeartbeatStmt = db.prepare(`
+  INSERT INTO device_status (
+    device_id, last_trip_id, has_gps_fix, sats, last_event_type, last_seen_at
+  ) VALUES (
+    $device_id, $trip_id, $has_gps_fix, $sats, 'heartbeat', $seen_at
+  )
+  ON CONFLICT(device_id) DO UPDATE SET
+    last_trip_id = COALESCE(excluded.last_trip_id, device_status.last_trip_id),
+    has_gps_fix = excluded.has_gps_fix,
+    sats = excluded.sats,
+    last_seen_at = excluded.last_seen_at
+`);
+
+export function upsertDeviceHeartbeat(params: {
+  deviceId: string;
+  tripId?: string;
+  hasGpsFix: boolean;
+  sats?: number;
+  seenAt: string;
+}): void {
+  upsertDeviceHeartbeatStmt.run({
+    $device_id: params.deviceId,
+    $trip_id: params.tripId ?? null,
+    $has_gps_fix: params.hasGpsFix ? 1 : 0,
+    $sats: typeof params.sats === "number" ? params.sats : 0,
+    $seen_at: params.seenAt,
+  });
+}
+
+export function getDeviceStatuses(offlineThresholdMs = 15000): DeviceStatusRecord[] {
+  const rows = db
+    .prepare(`
+      SELECT
+        device_id, last_trip_id, last_lat, last_lon, last_speed_kmh,
+        last_zone_label, last_weather_condition, last_recommended_speed_kmh,
+        last_event_type, has_gps_fix, sats, last_seen_at, last_location_at
+      FROM device_status
+      ORDER BY last_seen_at DESC, device_id ASC
+    `)
+    .all() as Array<{
+    device_id: string;
+    last_trip_id: string | null;
+    last_lat: number | null;
+    last_lon: number | null;
+    last_speed_kmh: number;
+    last_zone_label: string;
+    last_weather_condition: string;
+    last_recommended_speed_kmh: number;
+    last_event_type: string;
+    has_gps_fix: number;
+    sats: number;
+    last_seen_at: string;
+    last_location_at: string | null;
+  }>;
+
+  const nowMs = Date.now();
+
+  return rows
+    .map((r) => {
+      const seenMs = Date.parse(r.last_seen_at);
+      const ageMs = Number.isFinite(seenMs) ? Math.max(0, nowMs - seenMs) : Number.MAX_SAFE_INTEGER;
+      const isOnline = ageMs <= offlineThresholdMs;
+      const hasFix = r.has_gps_fix === 1;
+      const status: DevicePresence = !isOnline ? "offline" : hasFix ? "live" : "no_fix";
+
+      return {
+        device_id: r.device_id,
+        status,
+        is_online: isOnline,
+        has_gps_fix: hasFix,
+        last_trip_id: r.last_trip_id,
+        last_lat: r.last_lat,
+        last_lon: r.last_lon,
+        last_speed_kmh: r.last_speed_kmh,
+        last_zone_label: r.last_zone_label,
+        last_weather_condition: r.last_weather_condition,
+        last_recommended_speed_kmh: r.last_recommended_speed_kmh,
+        last_event_type: r.last_event_type,
+        sats: r.sats,
+        last_seen_at: r.last_seen_at,
+        last_location_at: r.last_location_at,
+        last_seen_seconds_ago: Number.isFinite(seenMs) ? Math.round(ageMs / 1000) : 0,
+      };
+    })
+    .sort((a, b) => {
+      if (a.is_online !== b.is_online) return a.is_online ? -1 : 1;
+      return b.last_seen_at.localeCompare(a.last_seen_at);
+    });
 }
 
 const getIncidentStmt = db.prepare(`SELECT * FROM road_incidents WHERE id = ?`);
@@ -246,9 +461,11 @@ export function getAuthorityMapData() {
 export function getSaccoDashboardData(thresholds?: {
   zDeltaThreshold?: number;
   brakeGThreshold?: number;
+  offlineThresholdMs?: number;
 }) {
   const zDeltaThreshold = thresholds?.zDeltaThreshold ?? 0.5;
   const brakeGThreshold = thresholds?.brakeGThreshold ?? 0.35;
+  const offlineThresholdMs = thresholds?.offlineThresholdMs ?? 15000;
 
   const recentLogs = db
     .prepare(`
@@ -302,5 +519,7 @@ export function getSaccoDashboardData(thresholds?: {
     };
   });
 
-  return { drivers: scoredDrivers, recent_logs: recentLogs };
+  const devices = getDeviceStatuses(offlineThresholdMs);
+
+  return { drivers: scoredDrivers, recent_logs: recentLogs, devices };
 }

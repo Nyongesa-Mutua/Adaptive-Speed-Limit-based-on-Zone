@@ -20,5 +20,6 @@ export async function fetchDashboardBundle(): Promise<DashboardBundle> {
     segments: authData.segments ?? [],
     drivers: saccoData.drivers ?? [],
     recentLogs: saccoData.recent_logs ?? [],
+    devices: saccoData.devices ?? [],
   };
 }

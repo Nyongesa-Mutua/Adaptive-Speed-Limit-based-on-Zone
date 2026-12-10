@@ -48,9 +48,31 @@ export interface TripLog {
   recorded_at: string;
 }
 
+export type DevicePresence = "live" | "no_fix" | "offline";
+
+export interface DeviceStatus {
+  device_id: string;
+  status: DevicePresence;
+  is_online: boolean;
+  has_gps_fix: boolean;
+  last_trip_id: string | null;
+  last_lat: number | null;
+  last_lon: number | null;
+  last_speed_kmh: number;
+  last_zone_label: string;
+  last_weather_condition: string;
+  last_recommended_speed_kmh: number;
+  last_event_type: string;
+  sats: number;
+  last_seen_at: string;
+  last_location_at: string | null;
+  last_seen_seconds_ago: number;
+}
+
 export interface DashboardBundle {
   incidents: Incident[];
   segments: SpeedSegment[];
   drivers: DriverSummary[];
   recentLogs: TripLog[];
+  devices: DeviceStatus[];
 }

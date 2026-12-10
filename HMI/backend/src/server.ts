@@ -4,10 +4,14 @@ import {
   getZoneContext,
 } from "./context";
 import {
+  db,
   getAuthorityMapData,
+  getDeviceStatuses,
   getSaccoDashboardData,
   insertTelemetryLog,
   type TelemetryInput,
+  upsertDeviceHeartbeat,
+  upsertDeviceTelemetry,
   upsertIncident,
 } from "./db";
 import { findOrCreateIncidentId, getNearbyHazards, redis } from "./geo";
@@ -18,6 +22,7 @@ const Z_DELTA_THRESHOLD = Math.max(0.1, POTHOLE_Z_THRESHOLD - 1.0);
 const BRAKE_G_THRESHOLD = Number(process.env.BRAKE_G_THRESHOLD || 0.35);
 const RADIUS_METERS = Number(process.env.CLUSTER_RADIUS_M || 15);
 const PLAYBACK_RADIUS_M = Number(process.env.PLAYBACK_RADIUS_M || 150);
+const DEVICE_OFFLINE_THRESHOLD_MS = Number(process.env.DEVICE_OFFLINE_THRESHOLD_MS || 15000);
 
 function jsonResponse(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -29,6 +34,82 @@ function jsonResponse(data: unknown, status = 200) {
       "Access-Control-Allow-Headers": "Content-Type",
     },
   });
+}
+
+async function getSnappedRoute(tripId: string): Promise<Array<[number, number]>> {
+  const rows = (
+    tripId && tripId !== "ALL"
+      ? db
+          .prepare(
+            `SELECT lat, lon FROM trip_logs WHERE trip_id = ? ORDER BY id ASC LIMIT 100`
+          )
+          .all(tripId)
+      : db
+          .prepare(
+            `SELECT lat, lon FROM trip_logs ORDER BY id DESC LIMIT 60`
+          )
+          .all()
+          .reverse()
+  ) as Array<{ lat: number; lon: number }>;
+
+  const rawPoints: Array<[number, number]> = rows.map((r) => [r.lat, r.lon]);
+  if (rawPoints.length < 2) return rawPoints;
+
+  // Filter out ~10m near-duplicate points so GPS jitter doesn't cause detours
+  const filtered: Array<[number, number]> = [rawPoints[0]];
+  for (const pt of rawPoints.slice(1)) {
+    const prev = filtered[filtered.length - 1];
+    const distApprox = Math.hypot(pt[0] - prev[0], pt[1] - prev[1]);
+    if (distApprox > 0.0001) {
+      filtered.push(pt);
+    }
+  }
+  if (filtered.length < 2) return rawPoints;
+
+  const start = filtered[0];
+  const end = filtered[filtered.length - 1];
+  const cacheKey = `roadline:${tripId}:${filtered.length}:${start[0].toFixed(4)},${start[1].toFixed(4)}:${end[0].toFixed(4)},${end[1].toFixed(4)}`;
+
+  try {
+    const cached = await redis.get(cacheKey);
+    if (cached) {
+      return JSON.parse(cached) as Array<[number, number]>;
+    }
+  } catch {
+    // Ignore Redis cache read errors and proceed to routing fallback
+  }
+
+  try {
+    // OSRM expects longitude,latitude pairs separated by semicolons
+    const coordsStr = filtered.map(([lat, lon]) => `${lon},${lat}`).join(";");
+    const url = `https://router.project-osrm.org/route/v1/driving/${coordsStr}?overview=full&geometries=geojson`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    if (!res.ok) return rawPoints;
+
+    const data = await res.json();
+    const geoCoords: Array<[number, number]> | undefined =
+      data?.routes?.[0]?.geometry?.coordinates;
+
+    if (!Array.isArray(geoCoords) || geoCoords.length < 2) {
+      return rawPoints;
+    }
+
+    // Flip [lon, lat] -> [lat, lon] for Leaflet
+    const snapped: Array<[number, number]> = geoCoords.map(([lon, lat]) => [
+      lat,
+      lon,
+    ]);
+
+    try {
+      await redis.set(cacheKey, JSON.stringify(snapped), "EX", 300);
+    } catch {
+      // Ignore Redis cache write errors
+    }
+
+    return snapped;
+  } catch {
+    return rawPoints;
+  }
 }
 
 async function handleTelemetry(body: TelemetryInput) {
@@ -47,7 +128,8 @@ async function handleTelemetry(body: TelemetryInput) {
     recorded_at: body.recorded_at || new Date().toISOString(),
   };
 
-  const firmwareEvent = typeof body.event === "string" ? body.event.trim().toLowerCase() : "";
+  const firmwareEvent =
+    typeof body.event === "string" ? body.event.trim().toLowerCase() : "";
   const zShockDelta = Math.abs(normalized.accel_z_g - 1.0);
   const isBumpEvent = firmwareEvent === "bump";
   const isPothole =
@@ -82,12 +164,28 @@ async function handleTelemetry(body: TelemetryInput) {
           ? "overspeed"
           : "telemetry";
 
-  // 3. Persist movement + context to SQLite
+  // 3. Persist movement + context + latest device presence to SQLite
+  const serverReceivedAt = new Date().toISOString();
   insertTelemetryLog(normalized, {
     eventType,
     recommendedSpeedKmh: decision.recommended_speed_kmh,
     zoneLabel: zone.label,
     weatherCondition: weather.condition,
+  });
+
+  upsertDeviceTelemetry({
+    deviceId: normalized.device_id,
+    tripId: normalized.trip_id,
+    lat: normalized.lat,
+    lon: normalized.lon,
+    speedKmh: normalized.speed_kmh,
+    zoneLabel: zone.label,
+    weatherCondition: weather.condition,
+    recommendedSpeedKmh: decision.recommended_speed_kmh,
+    eventType,
+    sats: typeof body.sats === "number" ? body.sats : undefined,
+    hasGpsFix: true,
+    seenAt: serverReceivedAt,
   });
 
   // 4. Cluster new potholes/blackspots in GeoRedis + SQLite
@@ -167,6 +265,37 @@ async function handleTelemetry(body: TelemetryInput) {
   );
 }
 
+interface HeartbeatInput {
+  device_id?: string;
+  trip_id?: string;
+  has_fix?: boolean;
+  sats?: number;
+}
+
+async function handleHeartbeat(body: HeartbeatInput) {
+  const deviceId = typeof body.device_id === "string" ? body.device_id.trim() : "";
+  if (!deviceId) {
+    return jsonResponse({ error: "device_id is required" }, 400);
+  }
+
+  const seenAt = new Date().toISOString();
+  const hasFix = Boolean(body.has_fix);
+  upsertDeviceHeartbeat({
+    deviceId,
+    tripId: typeof body.trip_id === "string" && body.trip_id.trim() ? body.trip_id.trim() : undefined,
+    hasGpsFix: hasFix,
+    sats: typeof body.sats === "number" ? body.sats : undefined,
+    seenAt,
+  });
+
+  return jsonResponse({
+    ok: true,
+    device_id: deviceId,
+    status: hasFix ? "live" : "no_fix",
+    server_time: seenAt,
+  });
+}
+
 Bun.serve({
   port: PORT,
   async fetch(req) {
@@ -197,6 +326,22 @@ Bun.serve({
       }
     }
 
+    if (req.method === "POST" && url.pathname === "/api/devices/heartbeat") {
+      try {
+        const body = (await req.json()) as HeartbeatInput;
+        return await handleHeartbeat(body);
+      } catch {
+        return jsonResponse({ error: "Invalid JSON payload" }, 400);
+      }
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/devices") {
+      return jsonResponse({
+        online_threshold_ms: DEVICE_OFFLINE_THRESHOLD_MS,
+        devices: getDeviceStatuses(DEVICE_OFFLINE_THRESHOLD_MS),
+      });
+    }
+
     if (req.method === "GET" && url.pathname === "/api/map/authorities") {
       return jsonResponse(getAuthorityMapData());
     }
@@ -206,8 +351,15 @@ Bun.serve({
         getSaccoDashboardData({
           zDeltaThreshold: Z_DELTA_THRESHOLD,
           brakeGThreshold: BRAKE_G_THRESHOLD,
+          offlineThresholdMs: DEVICE_OFFLINE_THRESHOLD_MS,
         })
       );
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/map/route") {
+      const tripId = url.searchParams.get("trip_id") || "ALL";
+      const coordinates = await getSnappedRoute(tripId);
+      return jsonResponse({ trip_id: tripId, coordinates });
     }
 
     return jsonResponse({ error: "Not found" }, 404);
